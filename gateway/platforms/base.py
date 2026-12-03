@@ -1582,9 +1582,10 @@ _SEND_RETRY_INLINE_WAIT_CAP_SECS = 60.0
 # Platform-neutral send-failure kinds for ``SendResult.error_kind``: too_long (size cap),
 # bad_format (markup rejected; plain-text retry fixes), forbidden (the bot CANNOT reach the user),
 # not_found (chat/thread/message gone), rate_limited, transient (connection-level, retry-safe),
-# unknown.
+# delivery_uncertain (the non-idempotent request may have reached the provider), unknown.
 SEND_ERROR_KINDS = frozenset(
-    {"too_long", "bad_format", "forbidden", "not_found", "rate_limited", "transient", "unknown"})
+    {"too_long", "bad_format", "forbidden", "not_found", "rate_limited", "transient",
+     "delivery_uncertain", "unknown"})
 
 # ``not_found`` substrings by blast radius: chat-level = target dead; thread/topic/message-level
 # leaves the parent chat reachable.
@@ -1619,12 +1620,16 @@ _SEND_ERROR_CLASSIFIERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
         "not enough rights", "have no rights", "not a member")),
     ("not_found", lambda b: _any_in(b, *_CHAT_LEVEL_NOT_FOUND_SUBSTRINGS, *_SUBCHAT_NOT_FOUND_SUBSTRINGS)),
     ("rate_limited", lambda b: _any_in(b, "flood", "too many requests", "retry after", "rate limit")),
-    ("transient", lambda b: _any_in(b, *_RETRYABLE_ERROR_PATTERNS, "connecttimeout")))
+    ("transient", lambda b: _any_in(b, "connecttimeout", "pooltimeout")),
+    ("delivery_uncertain", lambda b: _any_in(b, "readtimeout", "writetimeout", "timed out") or b.startswith("timeout")),
+    ("transient", lambda b: _any_in(b, *_RETRYABLE_ERROR_PATTERNS)))
 
 
 def classify_send_error(exc: Optional[BaseException], error_text: str = "") -> str:
-    """Map a send exception / error string to a :data:`SEND_ERROR_KINDS` value; anything
-    unrecognized is ``"unknown"`` so an unclassified failure is never mistaken for a benign one."""
+    """Classify a send failure, giving the HTTPX timeout phase priority over its message."""
+    names = {cls.__name__ for cls in type(exc).__mro__} if exc is not None else ()
+    if "TimeoutException" in names:
+        return "transient" if "ConnectTimeout" in names or "PoolTimeout" in names else "delivery_uncertain"
     blob = _error_blob(exc, error_text)
     return next((kind for kind, matches in _SEND_ERROR_CLASSIFIERS if matches(blob)), "unknown")
 
@@ -3406,20 +3411,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     @staticmethod
     def _is_rate_limited_error(error: Optional[str]) -> bool:
-        """Return True if the error string classifies as a rate limit / flood cap.
-
-        Single wrapper around :func:`classify_send_error` so the call sites in
-        :meth:`_send_with_retry` share one notion of "is this a rate limit" instead
-        of inline copies that could drift.
-        """
+        """Return True if the error string classifies as a rate limit / flood cap."""
         return classify_send_error(None, error or "") == "rate_limited"
 
     @staticmethod
     def _is_timeout_error(error: Optional[str]) -> bool:
         """Return True for read/write timeouts — NOT retryable and NOT a plain-text
         fallback trigger, because the request may already have been delivered."""
-        lowered = (error or "").lower()
-        return any(pat in lowered for pat in ("timed out", "readtimeout", "writetimeout"))
+        return classify_send_error(None, error or "") == "delivery_uncertain"
 
     def _unwrap_ephemeral(self, response: Any) -> tuple[Optional[str], int]:
         """Unwrap a str/None/:class:`EphemeralReply` response into ``(text, ttl)``. ``ttl > 0``
@@ -3504,19 +3503,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if result.success or self._send_retry_is_final(result):
             return result
         error_str = result.error or ""
-        # A rate-limited / flood-capped send is transient: back off (honoring the server's retry_after) rather
-        # than fall through to the plain-text fallback, which re-enters the ban and can truncate content. The
-        # platform-neutral classifier also matches a rate limit with no retry_after (a plugin adapter's bare RuntimeError).
-        is_rate_limited = self._is_rate_limited_error(error_str)
+        error_kind = result.error_kind or classify_send_error(None, error_str)
+        # Replaying an uncertain send can duplicate content that already arrived.
+        if error_kind == "delivery_uncertain":
+            return result
+        is_rate_limited = error_kind == "rate_limited"
         is_network = (
             result.retryable
             or is_rate_limited
             or result.retry_after is not None
-            or self._is_retryable_error(error_str)
+            or (result.error_kind is None and self._is_retryable_error(error_str))
+            or error_kind == "transient"
         )
-        # Timeouts: not safe to retry (may have delivered) and not a formatting error.
-        if not is_network and self._is_timeout_error(error_str):
-            return result
         if is_network:
             # A server-requested retry_after (Telegram FloodWait) overrides backoff, once per send.
             server_retry_after = result.retry_after
@@ -3552,19 +3550,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 error_str = result.error or ""
                 if self._send_retry_is_final(result):
                     return result
+                error_kind = result.error_kind or classify_send_error(None, error_str)
+                if error_kind == "delivery_uncertain":
+                    return result
                 if result.retry_after is not None:
                     server_retry_after = result.retry_after
-                # The failure kind can change between attempts (a transient error may
-                # later surface as a flood/rate-limit, or a rate-limited send may give
-                # way to a permanent formatting error). Reclassify from the refreshed
-                # error_str on every attempt so the break/continue decision below
-                # reflects the current attempt, not a stale first-send classification.
-                is_rate_limited = self._is_rate_limited_error(error_str)
+                is_rate_limited = error_kind == "rate_limited"
                 if not (
                     result.retryable
                     or is_rate_limited
                     or result.retry_after is not None
-                    or self._is_retryable_error(error_str)
+                    or (result.error_kind is None and self._is_retryable_error(error_str))
+                    or error_kind == "transient"
                 ):
                     break  # error switched to non-transient — fall through to plain-text fallback
             else:
@@ -3575,7 +3572,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 # (a fourth send at t=378 in an [0, 189, 378, 378] sequence). Return
                 # the typed failure so the delivery ledger owns redelivery after the
                 # cooldown instead — no extra sleep or request needed.
-                if self._is_rate_limited_error(error_str) or result.retry_after is not None:
+                if error_kind == "rate_limited" or result.retry_after is not None:
                     logger.error(
                         "[%s] Rate-limited send exhausted retries; returning typed failure "
                         "for redelivery (no notice sent inside active flood penalty): %s",

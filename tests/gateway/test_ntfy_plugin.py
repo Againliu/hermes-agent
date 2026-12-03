@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from gateway.config import PlatformConfig
@@ -246,6 +247,21 @@ class TestSend:
         posted_url = mock_client.post.call_args[0][0]
         assert posted_url.endswith("/override-out")
 
+
+    @pytest.mark.parametrize("timeout", [httpx.ConnectTimeout, httpx.PoolTimeout])
+    def test_send_retries_pre_dispatch_timeout(self, timeout):
+        adapter = self._make_adapter()
+        response = httpx.Response(200, json={"id": "published"})
+        adapter._http_client = AsyncMock()
+        adapter._http_client.post.side_effect = [timeout(""), response]
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = _run(adapter._send_with_retry("hermes-in", "**original**"))
+
+        assert [call.kwargs["content"] for call in adapter._http_client.post.await_args_list] == [
+            b"**original**", b"**original**",
+        ]
+        assert result.success and result.message_id == "published"
 
     def test_send_handles_timeout(self):
         adapter = self._make_adapter(topic="hermes-in")

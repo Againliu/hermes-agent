@@ -8,10 +8,13 @@ Verifies that:
 - Successful sends on retry return success
 - SendResult.retryable flag is respected
 """
-import pytest
+import asyncio
 from unittest.mock import AsyncMock, patch
 
-from gateway.platforms.base import BasePlatformAdapter, SendResult
+import httpx
+import pytest
+
+from gateway.platforms.base import BasePlatformAdapter, SendResult, classify_send_error
 from gateway.platforms.base import Platform, PlatformConfig
 
 
@@ -69,6 +72,90 @@ class TestIsTimeoutError:
     def test_none_is_not_timeout(self):
         assert not _StubAdapter._is_timeout_error(None)
 
+    @pytest.mark.parametrize("error", ["ReadTimeout", "WriteTimeout", "request timed out"])
+    def test_post_dispatch_timeout_is_delivery_uncertain(self, error):
+        assert classify_send_error(None, error) == "delivery_uncertain"
+
+    @pytest.mark.parametrize("error", ["ConnectTimeout", "PoolTimeout"])
+    def test_pre_dispatch_timeout_is_retryable(self, error):
+        assert classify_send_error(None, error) == "transient"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["connect", "pool", "read_first", "read_in_retry"])
+async def test_httpx_timeout_phase_controls_replay(phase, monkeypatch):
+    """Count complete POSTs accepted by a local receiver, including any fallback."""
+    monkeypatch.setattr("gateway.platforms.base.random.uniform", lambda *_: 0)
+    received = []
+    failures = []
+
+    async def receive(reader, writer):
+        try:
+            method, path, _ = (await reader.readline()).split()
+            headers = {}
+            while (line := await reader.readline()).strip():
+                key, value = line.split(b":", 1)
+                headers[key.lower()] = value.strip()
+            if path == b"/hold":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+                await writer.drain()
+                await reader.read()  # Keeps the only pooled connection occupied.
+                return
+            assert method == b"POST"
+            received.append(await reader.readexactly(int(headers[b"content-length"])))
+            if phase.startswith("read_") and len(received) == 1:
+                await reader.read()  # The request landed, but the client gets no response.
+            else:
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    transport = httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=1))
+    dispatch = transport.handle_async_request
+
+    async def dispatch_request(request):
+        if not failures and phase in ("connect", "read_in_retry"):
+            # A deterministic connect-phase failure before the POST reaches the socket.
+            raise httpx.ConnectTimeout("connection timed out", request=request)
+        return await dispatch(request)
+
+    monkeypatch.setattr(transport, "handle_async_request", dispatch_request)
+    timeout = httpx.Timeout(5, read=0.5, pool=0.1)
+    async with server, httpx.AsyncClient(transport=transport, timeout=timeout,
+                                         base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+        held = None
+        if phase == "pool":
+            held = await client.send(client.build_request("GET", "/hold"), stream=True)
+
+        async def send(chat_id, content, reply_to=None, metadata=None):
+            try:
+                await client.post("/send", content=content)
+            except httpx.TimeoutException as exc:
+                failures.append((type(exc), len(received)))
+                if held is not None:
+                    await held.aclose()
+                return SendResult(success=False, error=f"{type(exc).__name__}: {exc}",
+                                  retryable=phase == "read_first")
+            return SendResult(success=True, message_id="accepted")
+
+        adapter = _StubAdapter()
+        monkeypatch.setattr(adapter, "send", send)
+        result = await adapter._send_with_retry("chat1", "original message", base_delay=0)
+
+    expected_failures = {
+        "connect": [(httpx.ConnectTimeout, 0)],
+        "pool": [(httpx.PoolTimeout, 0)],
+        "read_first": [(httpx.ReadTimeout, 1)],
+        "read_in_retry": [(httpx.ConnectTimeout, 0), (httpx.ReadTimeout, 1)],
+    }
+    assert failures == expected_failures[phase]
+    assert received == [b"original message"]
+    assert result.success is (phase in ("connect", "pool"))
+
 
 # ---------------------------------------------------------------------------
 # _is_rate_limited_error
@@ -106,6 +193,25 @@ class TestSendWithRetryNetworkRetry:
         assert len(adapter._send_calls) == 2  # initial + 1 retry
 
     @pytest.mark.asyncio
+    async def test_retries_pool_timeout_and_resends_original_request(self):
+        """PoolTimeout / ConnectTimeout classify as ``transient`` (classify_send_error) because
+        the request never reached the server. The retry judgment must read that classification:
+        it must back off and resend the ORIGINAL request, not skip straight to the plain-text
+        fallback (which would rewrite the content and never retry the real payload)."""
+        adapter = _StubAdapter()
+        adapter._send_results = [
+            SendResult(success=False, error="httpx.PoolTimeout: pool timeout"),
+            SendResult(success=True, message_id="ok"),
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            result = await adapter._send_with_retry("chat1", "hello", max_retries=2, base_delay=0)
+        assert result.success
+        mock_sleep.assert_called()
+        assert len(adapter._send_calls) == 2  # initial + 1 retry, not initial + fallback
+        assert adapter._send_calls[1] == ("chat1", "hello"), (
+            f"second send must resend the original request, got {adapter._send_calls[1]!r}")
+
+    @pytest.mark.asyncio
     async def test_timeout_not_retried_to_prevent_duplicates(self):
         """ReadTimeout is NOT retried because the request may have reached
         the server — retrying a non-idempotent send risks duplicate delivery.
@@ -120,6 +226,30 @@ class TestSendWithRetryNetworkRetry:
         mock_sleep.assert_not_called()
         assert not result.success
         assert len(adapter._send_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_typed_delivery_uncertain_is_not_retried_or_fallen_back(self):
+        adapter = _StubAdapter()
+        adapter._send_results = [
+            SendResult(success=False, error="ack missing", error_kind="delivery_uncertain"),
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            result = await adapter._send_with_retry("chat1", "hello", max_retries=3, base_delay=0)
+        mock_sleep.assert_not_called()
+        assert result.error_kind == "delivery_uncertain"
+        assert len(adapter._send_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_retry_stops_when_outcome_becomes_uncertain(self):
+        adapter = _StubAdapter()
+        adapter._send_results = [
+            SendResult(success=False, error="ConnectError", retryable=True),
+            SendResult(success=False, error="ack missing", error_kind="delivery_uncertain"),
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await adapter._send_with_retry("chat1", "hello", max_retries=3, base_delay=0)
+        assert result.error_kind == "delivery_uncertain"
+        assert len(adapter._send_calls) == 2
 
 
 # ---------------------------------------------------------------------------

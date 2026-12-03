@@ -1,6 +1,7 @@
 """Tests for Signal messenger platform adapter."""
 import asyncio
 import base64
+import httpx
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock, patch, AsyncMock
@@ -778,6 +779,50 @@ class TestSignalSendReturnsMessageId:
 class TestSignalSendResultValidation:
     """Verify that send() validates recipient-level delivery results."""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout_at", [1, 2], ids=["first-chunk", "after-delivery"])
+    async def test_send_connect_timeout_replays_only_before_any_chunk_lands(self, monkeypatch, timeout_at):
+        adapter = _make_signal_adapter(monkeypatch)
+        adapter._stop_typing_indicator = AsyncMock()
+        attempted = []
+        delivered = []
+
+        async def post(url, json, timeout):
+            message = json["params"]["message"]
+            attempted.append(message)
+            if len(attempted) == timeout_at:
+                raise httpx.ConnectTimeout("")
+            delivered.append(message)
+            return _FakeHttpResponse({"result": {"timestamp": 1712345678000}})
+
+        adapter.client = MagicMock()
+        adapter.client.post = post
+        content = "x" * (adapter.MAX_MESSAGE_LENGTH + 500)
+        result = await adapter._send_with_retry("group:test-group", content, base_delay=0)
+
+        if timeout_at == 1:
+            assert result.success, result
+            assert len(delivered) == 2
+            assert attempted == [delivered[0], *delivered]
+            assert "".join(chunk.rsplit(" (", 1)[0] for chunk in delivered) == content
+        else:
+            assert not result.success
+            assert result.error_kind == "transient"
+            assert len(attempted) == 2
+            assert delivered == attempted[:1]
+
+    @pytest.mark.asyncio
+    async def test_send_read_timeout_is_not_replayed(self, monkeypatch):
+        adapter = _make_signal_adapter(monkeypatch)
+        adapter._stop_typing_indicator = AsyncMock()
+        adapter.client = MagicMock()
+        adapter.client.post = AsyncMock(side_effect=httpx.ReadTimeout(""))
+
+        result = await adapter._send_with_retry("group:test-group", "original")
+
+        assert not result.success
+        assert result.error_kind == "delivery_uncertain"
+        assert adapter.client.post.await_count == 1
 
     @pytest.mark.asyncio
     async def test_send_failure_when_results_has_success_false(self, monkeypatch):

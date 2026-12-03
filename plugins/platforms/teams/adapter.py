@@ -58,7 +58,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import MessageDeduplicator
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt, SendResult, cache_image_from_url, cache_media_bytes_async,
-    describe_proxy_error, env_proxy_for_redaction)
+    classify_send_error, describe_proxy_error, env_proxy_for_redaction)
 from gateway.platforms.base_exec_approval import approval_timeout_seconds, format_approval_deadline_line
 from agent.i18n import t
 from gateway.platforms.event import MessageEvent, MessageType
@@ -734,7 +734,7 @@ class TeamsAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=getattr(result, "id", None) if result else None)
         except Exception as e:
             logger.error("[teams] send_exec_approval failed: %s", (shown := describe_proxy_error(e, env_proxy_for_redaction(*_TEAMS_SDK_URLS))) or e, exc_info=not shown)
-            return SendResult(success=False, error=shown or str(e), retryable=True)
+            return SendResult(success=False, error=shown or str(e), retryable=True, error_kind=classify_send_error(e))
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None
@@ -742,12 +742,14 @@ class TeamsAdapter(BasePlatformAdapter):
         if not self._app:
             return SendResult(success=False, error="Teams app not initialized")
         last_message_id = None
-        for chunk in self.truncate_message(self.format_message(content)):
+        for idx, chunk in enumerate(self.truncate_message(self.format_message(content))):
             try:
                 if reply_to and reply_to.isdigit() and reply_to != "0":
                     try:
                         result = await self._app.reply(chat_id, reply_to, chunk)
                     except Exception as reply_err:
+                        if classify_send_error(reply_err) == "delivery_uncertain":
+                            raise
                         # Group chats 400 on threaded sends; the SDK has no typed HTTP errors → fall back on any.
                         logger.debug("Teams reply() failed, falling back to flat send: %s", reply_err)
                         result = await self._app.send(chat_id, chunk)
@@ -756,7 +758,10 @@ class TeamsAdapter(BasePlatformAdapter):
                 last_message_id = getattr(result, "id", None)
                 self._remember_sent(result)
             except Exception as e:  # the SDK's httpx client reads HTTPS_PROXY: the text may echo it
-                return SendResult(success=False, error=describe_proxy_error(e, env_proxy_for_redaction(*_TEAMS_SDK_URLS)) or str(e), retryable=True)
+                shown = describe_proxy_error(e, env_proxy_for_redaction(*_TEAMS_SDK_URLS))
+                return SendResult(success=False, error=shown or str(e), retryable=True,
+                                  error_kind=classify_send_error(e),
+                                  raw_response={"partial_overflow": True} if idx else None)
         return SendResult(success=True, message_id=last_message_id)
 
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
@@ -792,7 +797,7 @@ class TeamsAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=getattr(result, "id", None))
         except Exception as e:
             logger.error("[teams] send_%s failed: %s", media_label, (shown := describe_proxy_error(e, env_proxy_for_redaction(*_TEAMS_SDK_URLS))) or e, exc_info=not shown)
-            return SendResult(success=False, error=shown or str(e), retryable=True)
+            return SendResult(success=False, error=shown or str(e), retryable=True, error_kind=classify_send_error(e))
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
                          metadata: Optional[dict[str, Any]] = None) -> SendResult:

@@ -25,7 +25,7 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction
+from gateway.platforms.base import BasePlatformAdapter, SendResult, classify_send_error, describe_proxy_error, env_proxy_for_redaction
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret, send_error
 from gateway.platforms.helpers import MessageDeduplicator
@@ -292,8 +292,8 @@ class NtfyAdapter(BasePlatformAdapter):
             body_text = resp.text
             logger.warning("[%s] Send failed HTTP %d: %s", self.name, resp.status_code, body_text[:200])
             return SendResult(success=False, error=f"HTTP {resp.status_code}: {body_text[:200]}")
-        except httpx.TimeoutException:
-            return SendResult(success=False, error="Timeout publishing to ntfy")
+        except httpx.TimeoutException as exc:
+            return SendResult(success=False, error="Timeout publishing to ntfy", error_kind=classify_send_error(exc))
         except Exception as e:
             logger.error("[%s] Send error: %s", self.name, e)
             return SendResult(success=False, error=str(e))

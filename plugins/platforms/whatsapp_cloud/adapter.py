@@ -43,7 +43,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import config_connected_extra
 from gateway.platforms._shared import secrets_match
 from agent.i18n import t
-from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt, SendResult, transcode_to_ogg_opus
+from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt, SendResult, classify_send_error, transcode_to_ogg_opus
 from gateway.platforms.base_exec_approval import ea_header_text
 from gateway.platforms.helpers import bounded_put, caption_is_command
 from gateway.platforms.event import MessageEvent, MessageType
@@ -350,17 +350,18 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         code = err.get("code")
         return f"graph error {code} (HTTP {resp.status_code}): {message}" if code is not None else f"HTTP {resp.status_code}: {message}"
 
-    async def _post_messages(self, payload: dict[str, Any], *, fail_log: str, reject_log: str, reject_args: tuple = ()) -> tuple[list, Optional[str]]:
-        """POST one /messages payload. Returns ``(response messages[], None)`` or ``([], error)``."""
+    async def _post_messages(self, payload: dict[str, Any], *, fail_log: str, reject_log: str, reject_args: tuple = ()) -> tuple[list, Optional[SendResult]]:
+        """POST one /messages payload. Returns message IDs or a failed SendResult."""
         try:
             resp = await self._http_client.post(self._graph_url("messages"), headers=self._auth_headers(), json=payload)
         except Exception as exc:
             logger.exception(fail_log)
-            return [], str(exc) or type(exc).__name__
+            kind = classify_send_error(exc) if isinstance(exc, httpx.TimeoutException) else None
+            return [], SendResult(success=False, error=str(exc) or type(exc).__name__, error_kind=kind)
         if resp.status_code != 200:
             error_msg = self._response_error(resp)
             logger.warning(reject_log, resp.status_code, *reject_args, error_msg)
-            return [], error_msg
+            return [], SendResult(success=False, error=error_msg)
         try:
             return resp.json().get("messages") or [], None
         except Exception:
@@ -371,7 +372,7 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if self._http_client is None:
             return SendResult(success=False, error="Not connected")
         ids, err = await self._post_messages(payload, **log_kwargs)
-        return SendResult(success=False, error=err) if err is not None else SendResult(success=True, message_id=ids[0].get("id") if ids else None)
+        return err if err is not None else SendResult(success=True, message_id=ids[0].get("id") if ids else None)
 
     @staticmethod
     def _outbound_payload(chat_id: str, kind: str, block: Any, reply_to: Optional[str]) -> dict[str, Any]:
@@ -400,7 +401,9 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 reject_log="[whatsapp_cloud] send rejected (status=%d): %s",
             )
             if err is not None:
-                return SendResult(success=False, error=err)
+                if idx and err.error_kind:
+                    err.raw_response = {"partial_overflow": True}
+                return err
             last_message_id = ids[0].get("id") if ids else last_message_id
         # Index (chat_id, wamid) → text: Meta's inbound ``context`` carries only the
         # quoted message's id, so this is how replies to our messages resolve text.

@@ -21,7 +21,7 @@ from gateway.platforms._shared import extra_or_secret as _extra_or_secret, get_s
 from gateway.platforms._shared import config_connected_extra
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.base import (
-    BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction,
+    BasePlatformAdapter, SendResult, classify_send_error, describe_proxy_error, env_proxy_for_redaction,
     cache_image_from_bytes_async, cache_audio_from_bytes_async, cache_document_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType
@@ -199,7 +199,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             msg_id = str(data.get("guid") or data.get("messageGuid") or "ok")
             return SendResult(success=True, message_id=msg_id, raw_response=res)
         except Exception as exc:
-            return SendResult(success=False, error=_safe_error(exc, self.server_url))
+            kind = classify_send_error(exc) if isinstance(exc, httpx.TimeoutException) else None
+            return SendResult(success=False, error=_safe_error(exc, self.server_url), error_kind=kind)
 
     async def _private_api_chat_call(self, chat_id: str, action: str, method: str) -> bool:
         """Fire a private-API chat action (typing/read); True only if the call was made."""
@@ -391,7 +392,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         chunks = [c for para in paragraphs for c in (
             [para] if len(para) <= self.MAX_MESSAGE_LENGTH else self.truncate_message(para, self.MAX_MESSAGE_LENGTH))]
         last = SendResult(success=True)
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks):
             guid = await self._resolve_chat_guid(chat_id)
             if not guid:
                 if self._private_api_enabled and ("@" in chat_id or _ADDRESS_RE.match(chat_id)):  # address → new chat
@@ -401,6 +402,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             if reply_to and self._private_api_enabled and self._helper_connected:
                 payload.update(method="private-api", selectedMessageGuid=reply_to, partIndex=0)
             if not (last := await self._post_message("/api/v1/message/text", payload)).success:
+                if idx and last.error_kind:
+                    last.raw_response = {"partial_overflow": True}
                 return last
         return last
 
@@ -436,7 +439,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                                   raw_response=result)
             return SendResult(success=False, error=result.get("message", "Attachment upload failed"))
         except Exception as e:  # httpx reads HTTPS_PROXY itself: the text may echo it
-            return SendResult(success=False, error=_safe_error(e, self.server_url))
+            kind = classify_send_error(e) if isinstance(e, httpx.TimeoutException) else None
+            return SendResult(success=False, error=_safe_error(e, self.server_url), error_kind=kind)
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None,
                          reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:

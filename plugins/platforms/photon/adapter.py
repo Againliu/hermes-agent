@@ -40,7 +40,7 @@ from gateway.platforms._shared import (
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
     seed_extra_from_env as _seed_extra_from_env, send_error
 )
-from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.base import BasePlatformAdapter, SendResult, classify_send_error
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import compile_mention_patterns, spoken_mention_clips, strip_markdown
 from gateway.platforms.helpers import bypasses_chat_order, chat_ordered_work, voice_mention_gate_enabled
@@ -1607,7 +1607,8 @@ class PhotonAdapter(BasePlatformAdapter):
                                   raw_response={"error_class": e.error_class, "retryable": e.retryable})
             return SendResult(success=False, error=str(e))
         except Exception as e:
-            return SendResult(success=False, error=str(e))
+            kind = classify_send_error(e) if HTTPX_AVAILABLE and isinstance(e, httpx.TimeoutException) else None
+            return SendResult(success=False, error=str(e), error_kind=kind)
         self._record_sent_message(data.get("messageId"))
         if sent_text:
             await _record_sent_text_async(body.get("spaceId"), data.get("messageId"), sent_text)
@@ -1620,7 +1621,7 @@ class PhotonAdapter(BasePlatformAdapter):
         if rich_url:
             rich_result = await self._post_send("/send-richlink", {"spaceId": space_id, "url": rich_url},
                                                 sent_text=sent_text)
-            if rich_result.success:
+            if rich_result.success or rich_result.error_kind == "delivery_uncertain":
                 return rich_result
             logger.warning("[photon] rich-link send failed, falling back to plain text: %s", rich_result.error)
             markdown = False

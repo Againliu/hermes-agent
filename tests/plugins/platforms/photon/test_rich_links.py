@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 from typing import Any, Dict, List, Tuple
 
+import httpx
 import pytest
 
 from gateway.config import PlatformConfig
@@ -73,6 +74,28 @@ async def test_url_only_send_routes_to_richlink_endpoint(
 
     assert result.success is True
     assert calls == [("/send-richlink", {"spaceId": "+155****4567", "url": _URL})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "endpoint"), [("original", "/send"), (_URL, "/send-richlink")])
+async def test_send_does_not_replay_after_read_timeout(monkeypatch, text, endpoint):
+    adapter = _make_adapter(monkeypatch)
+    received = []
+
+    async def receive(path, body):
+        received.append((path, body.get("text") or body["url"]))
+        if len(received) == 1:
+            raise httpx.ReadTimeout("")
+        return {"ok": True, "messageId": "duplicate"}
+
+    monkeypatch.setattr(adapter, "_sidecar_call", receive)
+
+    result = await adapter._send_with_retry("test-chat", text)
+
+    assert received == [(endpoint, text)]
+    assert not result.success
+    assert result.error == ""
+    assert result.error_kind == "delivery_uncertain"
 
 
 @pytest.mark.asyncio

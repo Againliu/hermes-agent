@@ -27,7 +27,7 @@ from gateway.config import Platform, PlatformConfig
 from agent.i18n import t
 from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, cache_image_from_bytes_async,
-    cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_url, utf16_len,
+    cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_url, classify_send_error, utf16_len,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import redact_phone
@@ -636,6 +636,9 @@ class SignalAdapter(BasePlatformAdapter):
         except SignalRateLimitError:
             raise
         except Exception as e:
+            # Ordinary sends preserve the timeout phase for _rpc_send; batches handle failure themselves.
+            if method == "send" and not raise_on_rate_limit and isinstance(e, httpx.TimeoutException):
+                raise
             logger.log(fail_level, "Signal RPC %s failed: %s", method, e)
             return None
 
@@ -703,7 +706,11 @@ class SignalAdapter(BasePlatformAdapter):
 
     async def _rpc_send(self, params: dict[str, Any], fail_error: str) -> tuple[Any, Optional[SendResult]]:
         """Run a ``send`` RPC, validate and track it; ``(result, None)`` or ``(None, failed SendResult)``."""
-        if (result := await self._rpc("send", params)) is None:
+        try:
+            result = await self._rpc("send", params)
+        except httpx.TimeoutException as exc:
+            return None, SendResult(success=False, error=str(exc) or fail_error, error_kind=classify_send_error(exc))
+        if result is None:
             return None, SendResult(success=False, error=fail_error)
         success, err_msg = self._validate_send_result(result)
         if not success:
@@ -730,6 +737,8 @@ class SignalAdapter(BasePlatformAdapter):
                         chat_id)
             last_result, err = await self._rpc_send(params, "RPC send failed")
             if err:
+                if idx > 1 and err.error_kind:
+                    err.raw_response = {"partial_overflow": True}
                 return err
         # No editable message identifier; message_id=None keeps the stream consumer on the non-edit path.
         return SendResult(success=True, message_id=None, raw_response=last_result)
