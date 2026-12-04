@@ -1,10 +1,14 @@
-"""The viewer RPC client keeps an owner refusal's structured verdict (code + bounded data)."""
+"""The viewer RPC client preserves owner refusals and classifies lost answers."""
 import asyncio
+from contextlib import asynccontextmanager
 import json
 
 import pytest
 
-from websockets.exceptions import ConnectionClosedError
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.frames import Close
 from websockets.protocol import State
 
 from hermes_cli.gateway_client import NOT_SENT, GatewayClient, GatewayClientError, GatewayRPCError
@@ -29,6 +33,95 @@ class _Socket:
 
     async def __anext__(self):
         return await self.inbox.get()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code, detail", [
+    (1000, "WebSocket closed normally"),
+    (1001, "WebSocket closed normally"),
+    (1011, "WebSocket closed abnormally"),
+])
+async def test_websocket_close_reports_code_without_exposing_reason(code, detail):
+    calls = []
+
+    async def owner(socket):
+        calls.append(json.loads(await socket.recv()))
+        await socket.close(code, "private close reason")
+
+    async with serve(owner, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with connect(f"ws://127.0.0.1:{port}", proxy=None) as socket:
+            async with GatewayClient(socket) as client:
+                with pytest.raises(GatewayClientError, match=detail) as lost:
+                    await client.rpc("prompt.submit", _timeout=5, text="private request")
+                message = str(lost.value)
+                assert f"code {code}" in message
+                assert "turn outcome is unknown" in message and "do not resend the work" in message
+                assert "private" not in message
+                assert str(await asyncio.wait_for(client.events.get(), 5)) == message
+                with pytest.raises(GatewayClientError) as refused:
+                    await client.rpc("prompt.submit")
+                assert str(refused.value) == NOT_SENT
+    assert [call["method"] for call in calls] == ["prompt.submit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incoming, detail", [
+    (StopAsyncIteration(), "WebSocket closed normally"),
+    (ConnectionClosedOK(Close(1000, "private"), None), "WebSocket closed normally (code 1000)"),
+    (ConnectionClosedOK(Close(1005, ""), None), "WebSocket closed normally."),
+    (ConnectionClosedError(None, None), "WebSocket read failed (code 1006)"),
+    (ConnectionClosedError(None, Close(1007, "private")), "Invalid gateway frame (code 1007)"),
+    (OSError("private transport diagnostic"), "WebSocket read failed"),
+    (TimeoutError("private timeout diagnostic"), "WebSocket read timed out"),
+    ('{"private":', "Invalid gateway frame"),
+    (b"\xffprivate", "Invalid gateway frame"),
+    ('["private"]', "Invalid gateway frame"),
+    ('{"id":{"private":1}}', "Invalid gateway frame"),
+])
+async def test_reader_reports_safe_reason_without_a_pending_request(incoming, detail):
+    class _Disconnecting(_Socket):
+        async def __anext__(self):
+            if isinstance(incoming, Exception):
+                raise incoming
+            return incoming
+
+    async with GatewayClient(_Disconnecting(lambda request: None)) as client:
+        message = str(await asyncio.wait_for(client.events.get(), 5))
+        assert detail in message
+        assert "private" not in message
+
+
+def test_connection_does_not_resend_after_losing_an_rpc_answer():
+    sends = []
+    dials = []
+
+    class _ReadFails(_Socket):
+        async def __anext__(self):
+            await self.inbox.get()
+            raise OSError("private transport diagnostic")
+
+        async def send(self, raw):
+            sends.append(json.loads(raw)["method"])
+            self.inbox.put_nowait(None)
+
+    @asynccontextmanager
+    async def dial():
+        dials.append(None)
+        async with GatewayClient(_ReadFails(lambda request: None)) as client:
+            yield client
+
+    from hermes_cli.gateway_connection import GatewayConnection
+
+    connection = GatewayConnection(dial)
+    try:
+        with pytest.raises(GatewayClientError, match="WebSocket read failed") as lost:
+            connection.call("prompt.submit", timeout=5, text="private request")
+        assert "turn outcome is unknown" in str(lost.value)
+        assert "private" not in str(lost.value)
+    finally:
+        connection.close()
+    assert sends == ["prompt.submit"] and len(dials) == 1
 
 
 @pytest.mark.asyncio

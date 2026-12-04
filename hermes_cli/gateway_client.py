@@ -202,10 +202,20 @@ class GatewayClient:
             await self.reader
 
     async def _read(self):
-        from websockets.exceptions import ConnectionClosed
+        from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+        from websockets.frames import CloseCode
+
+        detail = code = None
         try:
             async for raw in self.websocket:
-                frame = json.loads(raw)
+                try:
+                    frame = json.loads(raw)
+                except (ValueError, RecursionError):
+                    detail = "Invalid gateway frame"
+                    break
+                if not isinstance(frame, dict) or isinstance(frame.get("id"), (dict, list)):
+                    detail = "Invalid gateway frame"
+                    break
                 future = self.pending.get(frame.get("id"))
                 if future is not None and not future.done():
                     if "error" in frame:
@@ -213,11 +223,34 @@ class GatewayClient:
                     else:
                         future.set_result(frame.get("result", {}))
                 elif "method" in frame:
-                    await self._deliver(frame, len(raw))
-        except (ConnectionClosed, OSError, ValueError, TimeoutError):
-            pass
+                    try:
+                        await self._deliver(frame, len(raw))
+                    except TimeoutError:
+                        detail = "Gateway event queue stalled"
+                        break
+            else:
+                # websockets consumes ConnectionClosedOK when iterating.
+                detail = "WebSocket closed normally"
+                code = getattr(self.websocket, "close_code", None)
+        except ConnectionClosed as exc:
+            if isinstance(exc, ConnectionClosedOK):
+                detail = "WebSocket closed normally"
+                code = exc.rcvd.code if exc.rcvd is not None else None
+            elif (exc.sent is not None and not exc.rcvd_then_sent
+                  and exc.sent.code in (CloseCode.PROTOCOL_ERROR, CloseCode.INVALID_DATA)):
+                detail, code = "Invalid gateway frame", exc.sent.code
+            elif exc.rcvd is not None:
+                detail, code = "WebSocket closed abnormally", exc.rcvd.code
+            else:
+                detail, code = "WebSocket read failed", CloseCode.ABNORMAL_CLOSURE
+        except TimeoutError:
+            detail = "WebSocket read timed out"
+        except (OSError, EOFError):
+            detail = "WebSocket read failed"
         finally:
-            error = GatewayClientError(DISCONNECTED)
+            if code is not None and code != CloseCode.NO_STATUS_RCVD:
+                detail = f"{detail} (code {code})"
+            error = GatewayClientError(f"{DISCONNECTED} {detail}." if detail else DISCONNECTED)
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(error)
